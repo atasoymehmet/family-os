@@ -89,7 +89,7 @@ def test_core_api_parent_session_login_logout(monkeypatch) -> None:
     def fake_execute(query: str, params: dict[str, object]) -> None:
         if "INSERT INTO parent_sessions" in query:
             sessions.add(str(params["token"]))
-        if "DELETE FROM parent_sessions" in query:
+        if "DELETE FROM parent_sessions" in query and "token" in params:
             sessions.discard(str(params["token"]))
 
     monkeypatch.setattr(core_main, "_query_one", fake_query_one)

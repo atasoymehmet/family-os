@@ -17,11 +17,42 @@ from family_os.schemas import TelegramIngestRequest, TelegramIngestResponse
 from family_os.store import STORE
 from family_os.telegram_router import route_telegram_message
 
+try:
+    from .dinner_ai import build_dinner_context, choose_dinner_with_ai
+    from .dinner_state_machine import evaluate_decision
+except ImportError:  # pragma: no cover - fallback for direct module loading in tests
+    import importlib.util
+
+    _APP_DIR = Path(__file__).resolve().parent
+
+    _DINNER_AI_SPEC = importlib.util.spec_from_file_location("dinner_ai", _APP_DIR / "dinner_ai.py")
+    if _DINNER_AI_SPEC is None or _DINNER_AI_SPEC.loader is None:
+        raise RuntimeError("Could not load dinner_ai module")
+    _dinner_ai_module = importlib.util.module_from_spec(_DINNER_AI_SPEC)
+    _DINNER_AI_SPEC.loader.exec_module(_dinner_ai_module)
+
+    _DINNER_SM_SPEC = importlib.util.spec_from_file_location("dinner_state_machine", _APP_DIR / "dinner_state_machine.py")
+    if _DINNER_SM_SPEC is None or _DINNER_SM_SPEC.loader is None:
+        raise RuntimeError("Could not load dinner_state_machine module")
+    _dinner_sm_module = importlib.util.module_from_spec(_DINNER_SM_SPEC)
+    _DINNER_SM_SPEC.loader.exec_module(_dinner_sm_module)
+
+    build_dinner_context = _dinner_ai_module.build_dinner_context
+    choose_dinner_with_ai = _dinner_ai_module.choose_dinner_with_ai
+    evaluate_decision = _dinner_sm_module.evaluate_decision
+
 
 logger = logging.getLogger(__name__)
 
 _SEED_FAMILY_NAME = "Atasoylar Ailesi"
 _DEFAULT_PIN = "1234"
+_SUPPORTED_TASK_SOURCES = {"TEMPLATE", "MANUAL", "ORCHESTRATOR"}
+_TASK_SOURCE_ALIASES = {
+    "PANEL": "MANUAL",
+    "PANEL_BULK": "MANUAL",
+    "AUTO_ASSIGNER": "ORCHESTRATOR",
+    "SUGGESTION_ENGINE": "ORCHESTRATOR",
+}
 
 
 class PinLoginRequest(BaseModel):
@@ -138,6 +169,27 @@ class TaskSuggestionApplyRequest(BaseModel):
     family_id: str
     date_query: str
     suggestions: list[TaskSuggestion] | None = None
+
+
+class DietProfileUpsertRequest(BaseModel):
+    family_id: str
+    diet_type: str
+    allergens: list[str] = []
+    restrictions: list[str] = []
+    macro_targets: dict[str, object] = {}
+    notes: str | None = None
+
+
+class DinnerVoteRequest(BaseModel):
+    family_id: str
+    member_id: str
+    vote: str
+    note: str | None = None
+
+
+class DinnerFinalizeRequest(BaseModel):
+    family_id: str
+    now_iso: str | None = None
 
 
 class KidsTemplateUpsertRequest(BaseModel):
@@ -322,6 +374,25 @@ def _default_plan_summary() -> str:
     )
 
 
+def _normalize_task_source(raw_source: str) -> str:
+    source = raw_source.strip().upper()
+    mapped = _TASK_SOURCE_ALIASES.get(source, source)
+    if mapped in _SUPPORTED_TASK_SOURCES:
+        return mapped
+    return "MANUAL"
+
+
+def _parse_dt(value: object | None) -> datetime | None:
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
+
+
 def _ensure_default_tasks(family_id: str, plan_date: str) -> None:
     existing = _query_one(
         """
@@ -456,15 +527,19 @@ def _resolve_member_family_id(member_id: str) -> str | None:
 
 
 def _resolve_family_id_by_chat(telegram_chat_id: int) -> str | None:
-    row = _query_one(
-        """
-        SELECT family_id::text AS family_id
-        FROM channels
-        WHERE telegram_chat_id = :telegram_chat_id
-        LIMIT 1
-        """,
-        {"telegram_chat_id": telegram_chat_id},
-    )
+    try:
+        row = _query_one(
+            """
+            SELECT family_id::text AS family_id
+            FROM channels
+            WHERE telegram_chat_id = :telegram_chat_id
+            LIMIT 1
+            """,
+            {"telegram_chat_id": telegram_chat_id},
+        )
+    except Exception:
+        logger.exception("Failed to resolve family by chat id")
+        return None
     if row is None:
         return None
     return str(row["family_id"])
@@ -683,7 +758,7 @@ def _assign_open_tasks_worker(family_id: str, date_query: str) -> dict[str, int]
             """
             UPDATE tasks
             SET assigned_to_member_id = CAST(:member_id AS uuid),
-                source = 'AUTO_ASSIGNER'
+                source = 'ORCHESTRATOR'
             WHERE id::text = :task_id
             """,
             {"task_id": str(task["id"]), "member_id": member_id},
@@ -1170,6 +1245,568 @@ def get_family_rules(family_id: str, session: dict[str, str] = Depends(require_p
         {"family_id": family_id},
     )
     return {"rules": rows}
+
+
+@app.get("/api/planning/diet-profiles")
+def get_diet_profiles(
+    family_id: str,
+    session: dict[str, str] = Depends(require_parent_auth),
+) -> dict[str, list[dict[str, object]]]:
+    _assert_session_family_scope(session, family_id)
+    rows = _query_all(
+        """
+        SELECT member_id::text AS member_id,
+               diet_type,
+               allergens_json,
+               restrictions_json,
+               macro_targets_json,
+               notes
+        FROM member_diet_profiles
+        WHERE family_id::text = :family_id
+        ORDER BY created_at ASC
+        """,
+        {"family_id": family_id},
+    )
+    return {
+        "profiles": [
+            {
+                "member_id": str(row["member_id"]),
+                "diet_type": str(row["diet_type"]),
+                "allergens": row.get("allergens_json") or [],
+                "restrictions": row.get("restrictions_json") or [],
+                "macro_targets": row.get("macro_targets_json") or {},
+                "notes": row.get("notes"),
+            }
+            for row in rows
+        ]
+    }
+
+
+@app.put("/api/planning/diet-profile/{member_id}")
+def put_diet_profile(
+    member_id: str,
+    payload: DietProfileUpsertRequest,
+    session: dict[str, str] = Depends(require_parent_auth),
+) -> dict[str, object]:
+    _assert_session_family_scope(session, payload.family_id)
+
+    member_family_id = _resolve_member_family_id(member_id)
+    if member_family_id is None:
+        raise HTTPException(status_code=404, detail="Member not found")
+    _assert_session_family_scope(session, member_family_id)
+
+    _execute(
+        """
+        INSERT INTO member_diet_profiles (
+            id,
+            family_id,
+            member_id,
+            diet_type,
+            allergens_json,
+            restrictions_json,
+            macro_targets_json,
+            notes,
+            created_at,
+            updated_at
+        )
+        VALUES (
+            CAST(:id AS uuid),
+            CAST(:family_id AS uuid),
+            CAST(:member_id AS uuid),
+            :diet_type,
+            CAST(:allergens_json AS jsonb),
+            CAST(:restrictions_json AS jsonb),
+            CAST(:macro_targets_json AS jsonb),
+            :notes,
+            NOW(),
+            NOW()
+        )
+        ON CONFLICT (member_id)
+        DO UPDATE SET
+            family_id = EXCLUDED.family_id,
+            diet_type = EXCLUDED.diet_type,
+            allergens_json = EXCLUDED.allergens_json,
+            restrictions_json = EXCLUDED.restrictions_json,
+            macro_targets_json = EXCLUDED.macro_targets_json,
+            notes = EXCLUDED.notes,
+            updated_at = NOW()
+        """,
+        {
+            "id": str(uuid4()),
+            "family_id": payload.family_id,
+            "member_id": member_id,
+            "diet_type": payload.diet_type.strip().upper(),
+            "allergens_json": json.dumps(payload.allergens),
+            "restrictions_json": json.dumps(payload.restrictions),
+            "macro_targets_json": json.dumps(payload.macro_targets),
+            "notes": payload.notes,
+        },
+    )
+
+    return {
+        "member_id": member_id,
+        "family_id": payload.family_id,
+        "diet_type": payload.diet_type.strip().upper(),
+        "allergens": payload.allergens,
+        "restrictions": payload.restrictions,
+        "macro_targets": payload.macro_targets,
+        "notes": payload.notes,
+    }
+
+
+@app.get("/api/planning/dinner/history")
+def get_dinner_history(
+    family_id: str,
+    days: int = 30,
+    session: dict[str, str] = Depends(require_parent_auth),
+) -> dict[str, list[dict[str, object]]]:
+    _assert_session_family_scope(session, family_id)
+    bounded_days = max(1, min(90, days))
+    rows = _query_all(
+        """
+        SELECT served_date::text AS served_date,
+               meal_name,
+               ingredients_json,
+               diet_fit_json
+        FROM dinner_history
+        WHERE family_id::text = :family_id
+          AND served_date >= CURRENT_DATE - (:days || ' days')::interval
+        ORDER BY served_date DESC
+        """,
+        {"family_id": family_id, "days": bounded_days},
+    )
+    return {"history": rows}
+
+
+@app.post("/api/planning/dinner/run")
+def run_dinner_planning(
+    family_id: str,
+    session: dict[str, str] = Depends(require_parent_auth),
+) -> dict[str, object]:
+    _assert_session_family_scope(session, family_id)
+
+    profile_rows = _query_all(
+        """
+        SELECT member_id::text AS member_id,
+               diet_type,
+               allergens_json,
+               restrictions_json,
+               macro_targets_json,
+               notes
+        FROM member_diet_profiles
+        WHERE family_id::text = :family_id
+        """,
+        {"family_id": family_id},
+    )
+    history_rows = _query_all(
+        """
+        SELECT served_date::text AS served_date,
+               meal_name,
+               ingredients_json,
+               diet_fit_json
+        FROM dinner_history
+        WHERE family_id::text = :family_id
+          AND served_date >= CURRENT_DATE - INTERVAL '30 days'
+        ORDER BY served_date DESC
+        """,
+        {"family_id": family_id},
+    )
+
+    now = datetime.utcnow()
+    today = date.today()
+    context = build_dinner_context(family_id=family_id, plan_date=today, diet_profiles=profile_rows, dinner_history=history_rows)
+    ai_result = choose_dinner_with_ai(context)
+
+    existing = _query_one(
+        """
+        SELECT COALESCE(MAX(attempt_no), 0) AS max_attempt
+        FROM dinner_plans
+        WHERE family_id::text = :family_id
+          AND plan_date = CURRENT_DATE
+        """,
+        {"family_id": family_id},
+    )
+    next_attempt = int(existing["max_attempt"]) + 1 if existing and existing.get("max_attempt") is not None else 1
+
+    plan_id = str(uuid4())
+    response_deadline_at = now + timedelta(minutes=30)
+    cutoff_at = datetime.combine(today, datetime.min.time()).replace(hour=11, minute=0)
+
+    _execute(
+        """
+        INSERT INTO dinner_plans (
+            id,
+            family_id,
+            plan_date,
+            attempt_no,
+            status,
+            chosen_meal_name,
+            ai_reasoning_summary,
+            response_deadline_at,
+            cutoff_at,
+            decision_reason,
+            finalized_at,
+            created_at,
+            updated_at
+        )
+        VALUES (
+            CAST(:id AS uuid),
+            CAST(:family_id AS uuid),
+            CURRENT_DATE,
+            :attempt_no,
+            'PENDING_APPROVAL',
+            :chosen_meal_name,
+            :ai_reasoning_summary,
+            :response_deadline_at,
+            :cutoff_at,
+            NULL,
+            NULL,
+            NOW(),
+            NOW()
+        )
+        """,
+        {
+            "id": plan_id,
+            "family_id": family_id,
+            "attempt_no": next_attempt,
+            "chosen_meal_name": ai_result["chosen_meal_name"],
+            "ai_reasoning_summary": ai_result["ai_reasoning_summary"],
+            "response_deadline_at": response_deadline_at,
+            "cutoff_at": cutoff_at,
+        },
+    )
+
+    for candidate in ai_result["candidates"]:
+        _execute(
+            """
+            INSERT INTO dinner_plan_candidates (
+                id,
+                dinner_plan_id,
+                meal_name,
+                ingredients_json,
+                nutrition_meta_json,
+                similarity_score,
+                is_selected,
+                created_at
+            )
+            VALUES (
+                CAST(:id AS uuid),
+                CAST(:dinner_plan_id AS uuid),
+                :meal_name,
+                CAST(:ingredients_json AS jsonb),
+                CAST(:nutrition_meta_json AS jsonb),
+                :similarity_score,
+                :is_selected,
+                NOW()
+            )
+            """,
+            {
+                "id": str(uuid4()),
+                "dinner_plan_id": plan_id,
+                "meal_name": candidate["meal_name"],
+                "ingredients_json": json.dumps(candidate["ingredients"]),
+                "nutrition_meta_json": json.dumps(candidate["nutrition_meta"]),
+                "similarity_score": candidate["similarity_score"],
+                "is_selected": bool(candidate.get("is_selected", False)),
+            },
+        )
+
+    return {
+        "plan_id": plan_id,
+        "attempt_no": next_attempt,
+        "status": "PENDING_APPROVAL",
+        "chosen_meal_name": ai_result["chosen_meal_name"],
+    }
+
+
+@app.get("/api/planning/dinner/today")
+def get_today_dinner_plan(
+    family_id: str,
+    session: dict[str, str] = Depends(require_parent_auth),
+) -> dict[str, object]:
+    _assert_session_family_scope(session, family_id)
+    row = _query_one(
+        """
+        SELECT id::text AS id,
+               attempt_no,
+               status,
+               chosen_meal_name,
+               ai_reasoning_summary,
+               response_deadline_at,
+               cutoff_at,
+               decision_reason,
+               finalized_at
+        FROM dinner_plans
+        WHERE family_id::text = :family_id
+          AND plan_date = CURRENT_DATE
+        ORDER BY attempt_no DESC
+        LIMIT 1
+        """,
+        {"family_id": family_id},
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Dinner plan not found")
+    return row
+
+
+@app.get("/api/planning/dinner/candidates")
+def get_dinner_candidates(
+    plan_id: str,
+    family_id: str,
+    session: dict[str, str] = Depends(require_parent_auth),
+) -> dict[str, list[dict[str, object]]]:
+    _assert_session_family_scope(session, family_id)
+    rows = _query_all(
+        """
+        SELECT meal_name, similarity_score, is_selected
+        FROM dinner_plan_candidates
+        WHERE dinner_plan_id::text = :plan_id
+        ORDER BY created_at ASC
+        """,
+        {"plan_id": plan_id},
+    )
+    return {"candidates": rows}
+
+
+@app.post("/api/planning/dinner/{plan_id}/vote")
+def vote_dinner_plan(
+    plan_id: str,
+    payload: DinnerVoteRequest,
+    session: dict[str, str] = Depends(require_parent_auth),
+) -> dict[str, object]:
+    _assert_session_family_scope(session, payload.family_id)
+    member_family_id = _resolve_member_family_id(payload.member_id)
+    if member_family_id is None:
+        raise HTTPException(status_code=404, detail="Member not found")
+    _assert_session_family_scope(session, member_family_id)
+
+    vote = payload.vote.strip().upper()
+    if vote not in {"APPROVE", "REJECT"}:
+        raise HTTPException(status_code=400, detail="Invalid vote")
+
+    _execute(
+        """
+        INSERT INTO dinner_approval_votes (
+            id,
+            dinner_plan_id,
+            family_id,
+            member_id,
+            vote,
+            note,
+            voted_at
+        )
+        VALUES (
+            CAST(:id AS uuid),
+            CAST(:dinner_plan_id AS uuid),
+            CAST(:family_id AS uuid),
+            CAST(:member_id AS uuid),
+            :vote,
+            :note,
+            NOW()
+        )
+        ON CONFLICT (dinner_plan_id, member_id)
+        DO UPDATE SET
+            vote = EXCLUDED.vote,
+            note = EXCLUDED.note,
+            voted_at = NOW()
+        """,
+        {
+            "id": str(uuid4()),
+            "dinner_plan_id": plan_id,
+            "family_id": payload.family_id,
+            "member_id": payload.member_id,
+            "vote": vote,
+            "note": payload.note,
+        },
+    )
+    return {"status": "recorded", "plan_id": plan_id, "vote": vote}
+
+
+@app.post("/api/planning/dinner/{plan_id}/finalize")
+def finalize_dinner_plan(
+    plan_id: str,
+    payload: DinnerFinalizeRequest,
+    session: dict[str, str] = Depends(require_parent_auth),
+) -> dict[str, object]:
+    _assert_session_family_scope(session, payload.family_id)
+    plan = _query_one(
+        """
+        SELECT id::text AS id,
+               family_id::text AS family_id,
+               attempt_no,
+               chosen_meal_name,
+               response_deadline_at,
+               cutoff_at
+        FROM dinner_plans
+        WHERE id::text = :plan_id
+          AND family_id::text = :family_id
+        LIMIT 1
+        """,
+        {"plan_id": plan_id, "family_id": payload.family_id},
+    )
+    if plan is None:
+        raise HTTPException(status_code=404, detail="Dinner plan not found")
+
+    votes = _query_all(
+        """
+        SELECT member_id::text AS member_id, vote
+        FROM dinner_approval_votes
+        WHERE dinner_plan_id::text = :plan_id
+        """,
+        {"plan_id": plan_id},
+    )
+
+    now = _parse_dt(payload.now_iso) or datetime.utcnow()
+    response_deadline_at = _parse_dt(plan.get("response_deadline_at"))
+    cutoff_at = _parse_dt(plan.get("cutoff_at"))
+    if response_deadline_at is None or cutoff_at is None:
+        raise HTTPException(status_code=500, detail="Dinner plan deadlines are invalid")
+
+    decision = evaluate_decision(
+        votes=votes,
+        response_deadline_at=response_deadline_at,
+        now=now,
+        cutoff_at=cutoff_at,
+        attempt_no=int(plan["attempt_no"]),
+        max_attempts=3,
+    )
+
+    if not decision.get("finalized", False):
+        return decision
+
+    status = str(decision["status"])
+    _execute(
+        """
+        UPDATE dinner_plans
+        SET status = :status,
+            decision_reason = :decision_reason,
+            finalized_at = NOW(),
+            updated_at = NOW()
+        WHERE id::text = :plan_id
+        """,
+        {"plan_id": plan_id, "status": status, "decision_reason": status},
+    )
+
+    selected = _query_one(
+        """
+        SELECT ingredients_json
+        FROM dinner_plan_candidates
+        WHERE dinner_plan_id::text = :plan_id
+          AND is_selected = true
+        ORDER BY created_at DESC
+        LIMIT 1
+        """,
+        {"plan_id": plan_id},
+    )
+    ingredients_json = selected.get("ingredients_json") if selected else []
+    ingredients = ingredients_json if isinstance(ingredients_json, list) else []
+
+    _execute(
+        """
+        INSERT INTO shopping_lists (
+            id,
+            family_id,
+            dinner_plan_id,
+            items_json,
+            status,
+            sent_to_telegram_at,
+            created_at,
+            updated_at
+        )
+        VALUES (
+            CAST(:id AS uuid),
+            CAST(:family_id AS uuid),
+            CAST(:dinner_plan_id AS uuid),
+            CAST(:items_json AS jsonb),
+            'READY',
+            NULL,
+            NOW(),
+            NOW()
+        )
+        ON CONFLICT (dinner_plan_id)
+        DO UPDATE SET
+            items_json = EXCLUDED.items_json,
+            status = EXCLUDED.status,
+            updated_at = NOW()
+        """,
+        {
+            "id": str(uuid4()),
+            "family_id": payload.family_id,
+            "dinner_plan_id": plan_id,
+            "items_json": json.dumps(ingredients),
+        },
+    )
+
+    _execute(
+        """
+        INSERT INTO dinner_history (
+            id,
+            family_id,
+            source_plan_id,
+            served_date,
+            meal_name,
+            ingredients_json,
+            diet_fit_json,
+            created_at
+        )
+        VALUES (
+            CAST(:id AS uuid),
+            CAST(:family_id AS uuid),
+            CAST(:source_plan_id AS uuid),
+            CURRENT_DATE,
+            :meal_name,
+            CAST(:ingredients_json AS jsonb),
+            CAST(:diet_fit_json AS jsonb),
+            NOW()
+        )
+        """,
+        {
+            "id": str(uuid4()),
+            "family_id": payload.family_id,
+            "source_plan_id": plan_id,
+            "meal_name": str(plan.get("chosen_meal_name") or "AI Dinner"),
+            "ingredients_json": json.dumps(ingredients),
+            "diet_fit_json": json.dumps({"decision": status}),
+        },
+    )
+
+    return {
+        "status": status,
+        "plan_id": plan_id,
+        "finalized": True,
+    }
+
+
+@app.post("/api/planning/dinner/finalize-window")
+def finalize_dinner_window(
+    family_id: str,
+    session: dict[str, str] = Depends(require_parent_auth),
+) -> dict[str, object]:
+    _assert_session_family_scope(session, family_id)
+    plan = _query_one(
+        """
+        SELECT id::text AS id
+        FROM dinner_plans
+        WHERE family_id::text = :family_id
+          AND plan_date = CURRENT_DATE
+          AND status = 'PENDING_APPROVAL'
+        ORDER BY attempt_no DESC
+        LIMIT 1
+        """,
+        {"family_id": family_id},
+    )
+    if plan is None:
+        return {"status": "ok", "processed": 0}
+
+    result = finalize_dinner_plan(
+        str(plan["id"]),
+        DinnerFinalizeRequest(family_id=family_id, now_iso=None),
+        session,
+    )
+    if result.get("status") == "RETRY":
+        run_dinner_planning(family_id, session)
+        return {"status": "ok", "processed": 1, "action": "retry"}
+    return {"status": "ok", "processed": 1, "action": "finalized", "result": result}
 
 
 @app.put("/api/family/rules")
@@ -1712,6 +2349,7 @@ def get_tasks(family_id: str, date_query: str) -> dict[str, list[dict[str, objec
 @app.post("/api/tasks")
 def create_task(payload: TaskCreateRequest) -> dict[str, object]:
     task_id = str(uuid4())
+    normalized_source = _normalize_task_source(payload.source)
     _execute(
         """
         INSERT INTO tasks (
@@ -1739,16 +2377,16 @@ def create_task(payload: TaskCreateRequest) -> dict[str, object]:
             NULL
         )
         """,
-        {
-            "id": task_id,
-            "family_id": payload.family_id,
-            "date_query": payload.date_query,
-            "title": payload.title,
-            "category": payload.category,
-            "assigned_to_member_id": payload.assigned_to_member_id,
-            "source": payload.source,
-        },
-    )
+            {
+                "id": task_id,
+                "family_id": payload.family_id,
+                "date_query": payload.date_query,
+                "title": payload.title,
+                "category": payload.category,
+                "assigned_to_member_id": payload.assigned_to_member_id,
+                "source": normalized_source,
+            },
+        )
     _log_sync_event(
         payload.family_id,
         "PANEL_TO_TELEGRAM",
@@ -1829,7 +2467,7 @@ def task_suggestions_apply(
                 'CHORES',
                 CAST(:assigned_to_member_id AS uuid),
                 'TODO',
-                'SUGGESTION_ENGINE',
+                'ORCHESTRATOR',
                 NOW(),
                 NULL
             )

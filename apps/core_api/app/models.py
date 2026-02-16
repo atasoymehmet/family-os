@@ -177,3 +177,85 @@ class AuditLog(Base):
     entity_id: Mapped[str | None] = mapped_column(UUID(as_uuid=False), nullable=True)
     metadata_json: Mapped[dict] = mapped_column(JSON, nullable=False)
     created_at: Mapped[str] = mapped_column(DateTime(timezone=False), nullable=False)
+
+
+class MemberDietProfile(Base):
+    __tablename__ = "member_diet_profiles"
+    __table_args__ = (UniqueConstraint("member_id", name="uq_member_diet_profile_member"),)
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True)
+    family_id: Mapped[str] = mapped_column(ForeignKey("families.id"), nullable=False)
+    member_id: Mapped[str] = mapped_column(ForeignKey("members.id"), nullable=False)
+    diet_type: Mapped[str] = mapped_column(String(32), nullable=False, default="NONE")
+    allergens_json: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    restrictions_json: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    macro_targets_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[str] = mapped_column(DateTime(timezone=False), nullable=False)
+    updated_at: Mapped[str] = mapped_column(DateTime(timezone=False), nullable=False)
+
+
+class DinnerPlan(Base):
+    __tablename__ = "dinner_plans"
+    __table_args__ = (UniqueConstraint("family_id", "plan_date", "attempt_no", name="uq_dinner_plan_family_date_attempt"),)
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True)
+    family_id: Mapped[str] = mapped_column(ForeignKey("families.id"), nullable=False)
+    plan_date: Mapped[str] = mapped_column(Date, nullable=False)
+    attempt_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    chosen_meal_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ai_reasoning_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    response_deadline_at: Mapped[str] = mapped_column(DateTime(timezone=False), nullable=False)
+    cutoff_at: Mapped[str] = mapped_column(DateTime(timezone=False), nullable=False)
+    decision_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    finalized_at: Mapped[str | None] = mapped_column(DateTime(timezone=False), nullable=True)
+    created_at: Mapped[str] = mapped_column(DateTime(timezone=False), nullable=False)
+    updated_at: Mapped[str] = mapped_column(DateTime(timezone=False), nullable=False)
+
+
+class DinnerPlanCandidate(Base):
+    __tablename__ = "dinner_plan_candidates"
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True)
+    dinner_plan_id: Mapped[str] = mapped_column(ForeignKey("dinner_plans.id"), nullable=False)
+    meal_name: Mapped[str] = mapped_column(Text, nullable=False)
+    ingredients_json: Mapped[list[dict]] = mapped_column(JSON, nullable=False)
+    nutrition_meta_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    similarity_score: Mapped[float] = mapped_column(Float, nullable=False)
+    is_selected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[str] = mapped_column(DateTime(timezone=False), nullable=False)
+
+
+class DinnerApprovalVote(Base):
+    __tablename__ = "dinner_approval_votes"
+    __table_args__ = (UniqueConstraint("dinner_plan_id", "member_id", name="uq_dinner_approval_vote_plan_member"),)
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True)
+    dinner_plan_id: Mapped[str] = mapped_column(ForeignKey("dinner_plans.id"), nullable=False)
+    family_id: Mapped[str] = mapped_column(ForeignKey("families.id"), nullable=False)
+    member_id: Mapped[str] = mapped_column(ForeignKey("members.id"), nullable=False)
+    vote: Mapped[str] = mapped_column(String(16), nullable=False)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    voted_at: Mapped[str] = mapped_column(DateTime(timezone=False), nullable=False)
+
+
+class DinnerHistory(Base):
+    __tablename__ = "dinner_history"
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True)
+    family_id: Mapped[str] = mapped_column(ForeignKey("families.id"), nullable=False)
+    source_plan_id: Mapped[str | None] = mapped_column(ForeignKey("dinner_plans.id"), nullable=True)
+    served_date: Mapped[str] = mapped_column(Date, nullable=False)
+    meal_name: Mapped[str] = mapped_column(Text, nullable=False)
+    ingredients_json: Mapped[list[dict]] = mapped_column(JSON, nullable=False)
+    diet_fit_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[str] = mapped_column(DateTime(timezone=False), nullable=False)
+
+
+class ShoppingList(Base):
+    __tablename__ = "shopping_lists"
+    __table_args__ = (UniqueConstraint("dinner_plan_id", name="uq_shopping_list_plan"),)
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True)
+    family_id: Mapped[str] = mapped_column(ForeignKey("families.id"), nullable=False)
+    dinner_plan_id: Mapped[str] = mapped_column(ForeignKey("dinner_plans.id"), nullable=False)
+    items_json: Mapped[list[dict]] = mapped_column(JSON, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    sent_to_telegram_at: Mapped[str | None] = mapped_column(DateTime(timezone=False), nullable=True)
+    created_at: Mapped[str] = mapped_column(DateTime(timezone=False), nullable=False)
+    updated_at: Mapped[str] = mapped_column(DateTime(timezone=False), nullable=False)
