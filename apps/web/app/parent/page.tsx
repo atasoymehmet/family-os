@@ -2,12 +2,10 @@
 
 import { useEffect, useMemo, useState } from "react";
 
-import DietProfilesCard from "./components/DietProfilesCard";
-import DinnerHistoryCard from "./components/DinnerHistoryCard";
-import PlanningDinnerCard from "./components/PlanningDinnerCard";
-
 const DEFAULT_FAMILY_ID = "4fa67dc2-a16f-4c5e-bd9e-a4f5cf8f3b12";
 const API = "/backend/api";
+
+type TabKey = "tasks" | "telegram" | "monitoring" | "settings";
 
 type Member = { id: string; role: string; display_name: string; is_active: boolean };
 type Task = { id: string; title: string; status: string; assigned_to_member_id: string | null };
@@ -17,40 +15,27 @@ type Suggestion = {
   assigned_to_member_id: string;
   assigned_to_display_name?: string;
   reason: string;
-  score?: number;
 };
 type SyncEvent = { id: string; direction: string; event_type: string; created_at: string };
-type Reward = { id: string; reward_key: string; status: string; created_at: string; redeemed_at: string | null };
-type GamificationSummary = {
-  current_streak: number;
-  best_streak: number;
-  total_points: number;
-  rewards: Reward[];
-};
-type DietProfile = {
-  member_id: string;
-  diet_type: string;
-  allergens: string[];
-  restrictions: string[];
-  macro_targets: Record<string, string | number | boolean>;
-  notes: string | null;
-};
-type DinnerCandidate = {
-  meal_name: string;
-  similarity_score?: number;
-  is_selected?: boolean;
-};
 type DinnerPlan = {
   id: string;
   attempt_no: number;
   status: string;
   chosen_meal_name: string | null;
   ai_reasoning_summary: string | null;
+  decision_reason?: string | null;
+};
+type DinnerCandidate = {
+  meal_name: string;
+  similarity_score?: number;
+  is_selected?: boolean;
 };
 type DinnerHistoryItem = {
   served_date: string;
   meal_name: string;
 };
+
+type TaskModalMode = "single" | "bulk";
 
 async function callApi<T>(path: string, init: RequestInit = {}, session?: string): Promise<T> {
   const headers = new Headers(init.headers || {});
@@ -72,7 +57,16 @@ async function callApi<T>(path: string, init: RequestInit = {}, session?: string
   return data as T;
 }
 
+function tabLabel(tab: TabKey): string {
+  if (tab === "tasks") return "Gorevler";
+  if (tab === "telegram") return "Telegram";
+  if (tab === "monitoring") return "Monitoring";
+  return "Settings";
+}
+
 export default function ParentDashboardPage() {
+  const [activeTab, setActiveTab] = useState<TabKey>("tasks");
+
   const [pin, setPin] = useState("");
   const [familyId, setFamilyId] = useState(DEFAULT_FAMILY_ID);
   const [session, setSession] = useState<string | null>(null);
@@ -96,6 +90,7 @@ export default function ParentDashboardPage() {
   const [busyWeight, setBusyWeight] = useState(1);
   const [dailyWeight, setDailyWeight] = useState(25);
   const [maxTasksPerDay, setMaxTasksPerDay] = useState(6);
+  const [templateText, setTemplateText] = useState("Dis fircala\nCantani hazirla\n30 dk kitap oku");
 
   const [channels, setChannels] = useState<Channel[]>([]);
   const [groupChatId, setGroupChatId] = useState("-1001234567890");
@@ -104,27 +99,19 @@ export default function ParentDashboardPage() {
   const [planSummary, setPlanSummary] = useState("");
   const [tasks, setTasks] = useState<Task[]>([]);
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
-  const [newTaskTitle, setNewTaskTitle] = useState("");
-  const [autoAssignAfterCreate, setAutoAssignAfterCreate] = useState(true);
-  const [bulkTaskText, setBulkTaskText] = useState("");
-  const [autoAssignAfterBulk, setAutoAssignAfterBulk] = useState(true);
   const [workerInfo, setWorkerInfo] = useState<string | null>(null);
 
-  const [templateText, setTemplateText] = useState("Dis fircala\nCantani hazirla\n30 dk kitap oku");
-
-  const [snapshotChatId, setSnapshotChatId] = useState("200001");
-  const [snapshotStart, setSnapshotStart] = useState("10:00");
-  const [snapshotEnd, setSnapshotEnd] = useState("11:00");
-  const [snapshotId, setSnapshotId] = useState("");
-  const [calendarIntervals, setCalendarIntervals] = useState<Array<{ start: string; end: string }>>([]);
-  const [syncEvents, setSyncEvents] = useState<SyncEvent[]>([]);
-  const [gamification, setGamification] = useState<GamificationSummary | null>(null);
-  const [dietProfiles, setDietProfiles] = useState<DietProfile[]>([]);
-  const [dietMemberId, setDietMemberId] = useState("");
-  const [dietType, setDietType] = useState("NONE");
   const [dinnerPlan, setDinnerPlan] = useState<DinnerPlan | null>(null);
   const [dinnerCandidates, setDinnerCandidates] = useState<DinnerCandidate[]>([]);
   const [dinnerHistory, setDinnerHistory] = useState<DinnerHistoryItem[]>([]);
+  const [syncEvents, setSyncEvents] = useState<SyncEvent[]>([]);
+
+  const [taskModalOpen, setTaskModalOpen] = useState(false);
+  const [taskModalMode, setTaskModalMode] = useState<TaskModalMode>("single");
+  const [newTaskTitle, setNewTaskTitle] = useState("");
+  const [bulkTaskText, setBulkTaskText] = useState("");
+  const [autoAssignAfterCreate, setAutoAssignAfterCreate] = useState(true);
+  const [autoAssignAfterBulk, setAutoAssignAfterBulk] = useState(true);
 
   const today = new Date().toISOString().slice(0, 10);
 
@@ -140,8 +127,6 @@ export default function ParentDashboardPage() {
     return out;
   }, [members]);
 
-  const selectedMember = members.find((m) => m.id === selectedMemberId) || null;
-
   async function loadDashboard(activeSession: string) {
     const [family, settings, memberRows, channelRows, plan, taskRows, templates, rules, events, initialSuggestions] = await Promise.all([
       callApi<{ id: string; name: string; timezone: string }>(`/family?family_id=${familyId}`),
@@ -155,14 +140,17 @@ export default function ParentDashboardPage() {
       callApi<{ status: string; summary: string }>(`/plans/today?family_id=${familyId}`),
       callApi<{ tasks: Task[] }>(`/tasks?family_id=${familyId}&date_query=${today}`),
       callApi<{ templates: Array<{ name: string; items: string[] }> }>(`/kids/templates`, {}, activeSession),
-      callApi<{ rules: Array<{ rule_key: string; is_enabled: boolean; config_json?: Record<string, number | boolean> }> }>(`/family/rules?family_id=${familyId}`, {}, activeSession),
+      callApi<{ rules: Array<{ rule_key: string; is_enabled: boolean; config_json?: Record<string, number | boolean> }> }>(
+        `/family/rules?family_id=${familyId}`,
+        {},
+        activeSession,
+      ),
       callApi<{ events: SyncEvent[] }>(`/sync/events?family_id=${familyId}&limit=20`, {}, activeSession),
       callApi<{ suggestions: Suggestion[] }>(`/tasks/suggestions?family_id=${familyId}&date_query=${today}`, {}, activeSession),
     ]);
 
     setFamilyName(family.name);
     setTimezone(family.timezone);
-
     setLanguage(settings.language);
     setWeekStart(settings.week_starts_on);
     setQuietStart(settings.quiet_hours_start);
@@ -172,43 +160,12 @@ export default function ParentDashboardPage() {
     const firstParent = memberRows.members.find((m) => m.role.includes("PARENT"));
     const chosen = firstParent?.id || memberRows.members[0]?.id || "";
     setSelectedMemberId(chosen);
-    setDietMemberId(chosen);
 
     setChannels(channelRows.channels);
     setPlanSummary(plan.summary);
     setTasks(taskRows.tasks);
     setSyncEvents(events.events || []);
     setSuggestions(initialSuggestions.suggestions || []);
-
-    try {
-      const [profiles, history] = await Promise.all([
-        callApi<{ profiles: DietProfile[] }>(`/planning/diet-profiles?family_id=${familyId}`, {}, activeSession),
-        callApi<{ history: DinnerHistoryItem[] }>(`/planning/dinner/history?family_id=${familyId}&days=30`, {}, activeSession),
-      ]);
-      setDietProfiles(profiles.profiles || []);
-      setDinnerHistory(history.history || []);
-      const profileForMember = (profiles.profiles || []).find((profile) => profile.member_id === chosen);
-      if (profileForMember) {
-        setDietType(profileForMember.diet_type);
-      }
-    } catch (_err) {
-      setDietProfiles([]);
-      setDinnerHistory([]);
-    }
-
-    try {
-      const plan = await callApi<DinnerPlan>(`/planning/dinner/today?family_id=${familyId}`, {}, activeSession);
-      setDinnerPlan(plan);
-      const candidateRows = await callApi<{ candidates: DinnerCandidate[] }>(
-        `/planning/dinner/candidates?plan_id=${plan.id}&family_id=${familyId}`,
-        {},
-        activeSession,
-      );
-      setDinnerCandidates(candidateRows.candidates || []);
-    } catch (_err) {
-      setDinnerPlan(null);
-      setDinnerCandidates([]);
-    }
 
     if (templates.templates[0]) {
       setTemplateText((templates.templates[0].items || []).join("\n"));
@@ -224,6 +181,25 @@ export default function ParentDashboardPage() {
     setDailyWeight(Number(assignmentRule.daily_load_weight ?? 25));
     setMaxTasksPerDay(Number(assignmentRule.max_tasks_per_day ?? 6));
 
+    try {
+      const [history, todayPlan] = await Promise.all([
+        callApi<{ history: DinnerHistoryItem[] }>(`/planning/dinner/history?family_id=${familyId}&days=30`, {}, activeSession),
+        callApi<DinnerPlan>(`/planning/dinner/today?family_id=${familyId}`, {}, activeSession),
+      ]);
+      setDinnerHistory(history.history || []);
+      setDinnerPlan(todayPlan);
+      const candidateRows = await callApi<{ candidates: DinnerCandidate[] }>(
+        `/planning/dinner/candidates?plan_id=${todayPlan.id}&family_id=${familyId}`,
+        {},
+        activeSession,
+      );
+      setDinnerCandidates(candidateRows.candidates || []);
+    } catch (_err) {
+      setDinnerPlan(null);
+      setDinnerCandidates([]);
+      setDinnerHistory([]);
+    }
+
     if (chosen) {
       const pref = await callApi<{ member_id: string; is_enabled: boolean; adult_opt_in: boolean }>(
         `/nudges/prefs?member_id=${chosen}`,
@@ -232,20 +208,6 @@ export default function ParentDashboardPage() {
       );
       setNudgeEnabled(pref.is_enabled);
       setAdultOptIn(pref.adult_opt_in);
-
-      const calendar = await callApi<{ member_id: string; intervals: Array<{ start: string; end: string }> }>(
-        `/calendar/today?member_id=${chosen}`,
-        {},
-        activeSession,
-      );
-      setCalendarIntervals(calendar.intervals || []);
-
-      const game = await callApi<GamificationSummary>(
-        `/kids/gamification/summary?family_id=${familyId}&member_id=${chosen}`,
-        {},
-        activeSession,
-      );
-      setGamification(game);
     }
   }
 
@@ -260,25 +222,11 @@ export default function ParentDashboardPage() {
         );
         setNudgeEnabled(pref.is_enabled);
         setAdultOptIn(pref.adult_opt_in);
-
-        const calendar = await callApi<{ member_id: string; intervals: Array<{ start: string; end: string }> }>(
-          `/calendar/today?member_id=${selectedMemberId}`,
-          {},
-          session,
-        );
-        setCalendarIntervals(calendar.intervals || []);
-
-        const game = await callApi<GamificationSummary>(
-          `/kids/gamification/summary?family_id=${familyId}&member_id=${selectedMemberId}`,
-          {},
-          session,
-        );
-        setGamification(game);
       } catch (err) {
         setError(err instanceof Error ? err.message : "Beklenmeyen hata");
       }
     })();
-  }, [session, selectedMemberId, familyId]);
+  }, [session, selectedMemberId]);
 
   async function login() {
     try {
@@ -379,6 +327,7 @@ export default function ParentDashboardPage() {
         session,
       ),
     ]);
+    await loadDashboard(session);
   }
 
   async function linkGroup() {
@@ -425,7 +374,37 @@ export default function ParentDashboardPage() {
     if (session) await loadDashboard(session);
   }
 
-  async function createTaskUnassigned() {
+  async function runAssignmentWorker() {
+    if (!session) return;
+    const result = await callApi<{ open_count: number; assigned_count: number }>(
+      `/tasks/assign/worker?family_id=${familyId}&date_query=${today}`,
+      { method: "POST" },
+      session,
+    );
+    setWorkerInfo(`${result.assigned_count}/${result.open_count} acik gorev atandi`);
+    await loadDashboard(session);
+  }
+
+  async function refreshSuggestions() {
+    if (!session) return;
+    const data = await callApi<{ suggestions: Suggestion[] }>(`/tasks/suggestions?family_id=${familyId}&date_query=${today}`, {}, session);
+    setSuggestions(data.suggestions || []);
+  }
+
+  async function applySuggestions() {
+    if (!session) return;
+    await callApi(
+      "/tasks/suggestions/apply",
+      {
+        method: "POST",
+        body: JSON.stringify({ family_id: familyId, date_query: today, suggestions }),
+      },
+      session,
+    );
+    await loadDashboard(session);
+  }
+
+  async function submitSingleTask() {
     if (!newTaskTitle.trim()) return;
     await callApi("/tasks", {
       method: "POST",
@@ -441,34 +420,16 @@ export default function ParentDashboardPage() {
     setNewTaskTitle("");
     if (session && autoAssignAfterCreate) {
       await runAssignmentWorker();
-      return;
+    } else if (session) {
+      await loadDashboard(session);
     }
-    if (session) await loadDashboard(session);
+    setTaskModalOpen(false);
   }
 
-  async function runAssignmentWorker() {
-    if (!session) return;
-    const result = await callApi<{ open_count: number; assigned_count: number }>(
-      `/tasks/assign/worker?family_id=${familyId}&date_query=${today}`,
-      { method: "POST" },
-      session,
-    );
-    setWorkerInfo(`${result.assigned_count}/${result.open_count} acik gorev atandi`);
-    await loadDashboard(session);
-  }
-
-  function taskAssignmentReason(task: Task): string | null {
-    if (!task.assigned_to_member_id) return null;
-    const hit = suggestions.find(
-      (s) => s.title.toLowerCase() === task.title.toLowerCase() && s.assigned_to_member_id === task.assigned_to_member_id,
-    );
-    return hit?.reason || null;
-  }
-
-  async function createBulkTasks() {
+  async function submitBulkTasks() {
     const titles = bulkTaskText
       .split("\n")
-      .map((s) => s.trim())
+      .map((value) => value.trim())
       .filter(Boolean);
     if (titles.length === 0) return;
 
@@ -487,43 +448,20 @@ export default function ParentDashboardPage() {
         }),
       ),
     );
-
     setBulkTaskText("");
     if (session && autoAssignAfterBulk) {
       await runAssignmentWorker();
-      return;
+    } else if (session) {
+      await loadDashboard(session);
     }
-    if (session) await loadDashboard(session);
-  }
-
-  async function refreshSuggestions() {
-    if (!session) return;
-    const data = await callApi<{ suggestions: Suggestion[] }>(
-      `/tasks/suggestions?family_id=${familyId}&date_query=${today}`,
-      {},
-      session,
-    );
-    setSuggestions(data.suggestions || []);
-  }
-
-  async function applySuggestions() {
-    if (!session) return;
-    await callApi(
-      "/tasks/suggestions/apply",
-      {
-        method: "POST",
-        body: JSON.stringify({ family_id: familyId, date_query: today, suggestions }),
-      },
-      session,
-    );
-    await loadDashboard(session);
+    setTaskModalOpen(false);
   }
 
   async function saveTemplate() {
     if (!session) return;
     const items = templateText
       .split("\n")
-      .map((s) => s.trim())
+      .map((value) => value.trim())
       .filter(Boolean);
     await callApi(
       "/kids/templates",
@@ -536,335 +474,330 @@ export default function ParentDashboardPage() {
     await loadDashboard(session);
   }
 
-  async function uploadSnapshot() {
-    if (!selectedMemberId) return;
-    const data = await callApi<{ snapshot_id: string }>("/calendar/snapshots/upload", {
-      method: "POST",
-      body: JSON.stringify({
-        family_id: familyId,
-        member_id: selectedMemberId,
-        date_hint: today,
-        telegram_chat_id: Number(snapshotChatId),
-        intervals: [{ start: snapshotStart, end: snapshotEnd }],
-      }),
-    });
-    setSnapshotId(data.snapshot_id);
-  }
-
-  async function confirmSnapshot(action: "CONFIRM" | "REJECT") {
-    if (!snapshotId || !session) return;
-    await callApi(`/calendar/snapshots/${snapshotId}/confirm`, {
-      method: "POST",
-      body: JSON.stringify({ action }),
-    });
-    await loadDashboard(session);
-  }
-
-  async function generateNudge() {
-    if (!selectedMemberId) return;
-    await callApi("/nudges/generate", {
-      method: "POST",
-      body: JSON.stringify({ family_id: familyId, member_id: selectedMemberId, sensitivity: adultOptIn ? "adult" : "romantic" }),
-    });
-    if (session) await loadDashboard(session);
-  }
-
-  async function redeemReward(rewardId: string) {
-    if (!session) return;
-    await callApi(`/parent/rewards/${rewardId}/redeem?family_id=${familyId}`, { method: "POST" }, session);
-    await loadDashboard(session);
-  }
-
-  async function saveDietProfile() {
-    if (!session || !dietMemberId) return;
-    await callApi(
-      `/planning/diet-profile/${dietMemberId}`,
-      {
-        method: "PUT",
-        body: JSON.stringify({ family_id: familyId, diet_type: dietType, allergens: [], restrictions: [], macro_targets: {}, notes: null }),
-      },
-      session,
+  function taskAssignmentReason(task: Task): string | null {
+    if (!task.assigned_to_member_id) return null;
+    const hit = suggestions.find(
+      (suggestion) => suggestion.title.toLowerCase() === task.title.toLowerCase() && suggestion.assigned_to_member_id === task.assigned_to_member_id,
     );
-    await loadDashboard(session);
+    return hit?.reason || null;
   }
 
-  async function runDinnerPlan() {
-    if (!session) return;
-    await callApi(`/planning/dinner/run?family_id=${familyId}`, { method: "POST" }, session);
-    await loadDashboard(session);
-  }
-
-  async function finalizeDinnerPlan() {
-    if (!session || !dinnerPlan) return;
-    await callApi(
-      `/planning/dinner/${dinnerPlan.id}/finalize`,
-      { method: "POST", body: JSON.stringify({ family_id: familyId }) },
-      session,
-    );
-    await loadDashboard(session);
-  }
-
-  async function voteDinner(vote: "APPROVE" | "REJECT") {
-    if (!session || !dinnerPlan || !selectedMemberId) return;
-    await callApi(
-      `/planning/dinner/${dinnerPlan.id}/vote`,
-      {
-        method: "POST",
-        body: JSON.stringify({ family_id: familyId, member_id: selectedMemberId, vote, note: "panel" }),
-      },
-      session,
-    );
-    await loadDashboard(session);
+  function openTaskModal(mode: TaskModalMode) {
+    setTaskModalMode(mode);
+    setTaskModalOpen(true);
   }
 
   if (!session) {
     return (
-      <main className="shell stack">
-        <section className="phone">
-          <div className="phone-top" />
-          <div className="phone-body stack">
-            <h1 style={{ margin: 0 }}>Parent Login</h1>
-            <input className="input" value={familyId} onChange={(e) => setFamilyId(e.target.value)} placeholder="family_id" />
-            <input className="input" value={pin} onChange={(e) => setPin(e.target.value)} placeholder="PIN" inputMode="numeric" />
-            <button className="btn" onClick={login}>Giris yap</button>
-            {error ? <p style={{ color: "#b91c1c", margin: 0 }}>{error}</p> : null}
-          </div>
+      <main className="ios-shell stack">
+        <section className="login-card stack">
+          <div className="chip">Parent Login</div>
+          <h1 className="title">Family OS Parent Panel</h1>
+          <p className="subtitle">PIN ile giris yap ve aile aksiyonlarini tek panelden yonet.</p>
+          <input className="field" value={familyId} onChange={(event) => setFamilyId(event.target.value)} placeholder="family_id" />
+          <input className="field" value={pin} onChange={(event) => setPin(event.target.value)} placeholder="PIN" inputMode="numeric" />
+          <button className="primary-btn" onClick={login}>Giris yap</button>
+          {error ? <p className="danger-text">{error}</p> : null}
         </section>
       </main>
     );
   }
 
   return (
-    <main className="shell stack">
-      <section className="hero stack">
+    <main className="ios-shell stack">
+      <section className="hero-card stack">
         <div className="row">
-          <span className="badge">{familyName}</span>
-          <button className="btn ghost" onClick={logout}>Cikis</button>
+          <div>
+            <h1 className="hero-title">{familyName}</h1>
+            <p className="subtitle">{timezone} - Parent cockpit</p>
+          </div>
+          <button className="ghost-btn" onClick={logout}>Cikis</button>
         </div>
-        <p style={{ margin: 0 }}>Telegram first panel, backend endpointlerine bagli canli demo.</p>
-        {error ? <p style={{ color: "#ffd8d8", margin: 0 }}>{error}</p> : null}
+        {error ? <p className="danger-text">{error}</p> : null}
       </section>
 
-      <section className="card stack" id="telegram">
-        <h2 style={{ margin: 0 }}>Telegram kanallari</h2>
-        <div className="row">
-          <input className="input" value={groupChatId} onChange={(e) => setGroupChatId(e.target.value)} placeholder="Group chat id" />
-          <button className="btn" onClick={linkGroup}>Group bagla</button>
-        </div>
-        <div className="row">
-          <input className="input" value={privateChatId} onChange={(e) => setPrivateChatId(e.target.value)} placeholder="Private chat id" />
-          <button className="btn secondary" onClick={linkPrivate} disabled={!selectedMemberId}>Private bagla</button>
-        </div>
-        <div className="stack">
-          {channels.map((c) => (
-            <div className="task-item row" key={`${c.telegram_chat_id}-${c.type}`}>
-              <span>{c.type}</span>
-              <span className="muted">{c.telegram_chat_id}</span>
-            </div>
-          ))}
-        </div>
+      <section className="tabbar" aria-label="Parent panel tabs">
+        {(["tasks", "telegram", "monitoring", "settings"] as TabKey[]).map((tab) => (
+          <button
+            key={tab}
+            className={tab === activeTab ? "tab-btn active" : "tab-btn"}
+            onClick={() => setActiveTab(tab)}
+            type="button"
+          >
+            {tabLabel(tab)}
+          </button>
+        ))}
       </section>
 
-      <section className="card stack" id="plan">
-        <h2 style={{ margin: 0 }}>Plan ve gorevler</h2>
-        <div className="row">
-          <button className="btn ghost" onClick={draftPlan}>Draft yenile</button>
-          <button className="btn" onClick={approvePlan}>Approve</button>
-        </div>
-        {workerInfo ? <small className="muted">{workerInfo}</small> : null}
-        <div className="row">
-          <input
-            className="input"
-            value={newTaskTitle}
-            onChange={(e) => setNewTaskTitle(e.target.value)}
-            placeholder="Yeni gorev (varsayilan unassigned)"
-          />
-          <button className="btn secondary" onClick={createTaskUnassigned}>Gorev ekle</button>
-          <button className="btn ghost" onClick={runAssignmentWorker}>Worker assign</button>
-        </div>
-        <label className="row" style={{ justifyContent: "flex-start", gap: 8 }}>
-          <input type="checkbox" checked={autoAssignAfterCreate} onChange={() => setAutoAssignAfterCreate((v) => !v)} />
-          <span>Yeni gorev eklendiginde sistemi hemen atama calistirsin</span>
-        </label>
-        <textarea
-          className="input"
-          rows={4}
-          value={bulkTaskText}
-          onChange={(e) => setBulkTaskText(e.target.value)}
-          placeholder={"Toplu gorev ekle (her satir bir gorev)\nSofrayi topla\nBulasik makinesi\nKiyafet katla"}
-        />
-        <div className="row">
-          <label className="row" style={{ justifyContent: "flex-start", gap: 8 }}>
-            <input type="checkbox" checked={autoAssignAfterBulk} onChange={() => setAutoAssignAfterBulk((v) => !v)} />
-            <span>Toplu eklemeden sonra worker assign</span>
-          </label>
-          <button className="btn secondary" onClick={createBulkTasks}>Toplu gorev olustur</button>
-        </div>
-        <textarea className="input" rows={3} value={planSummary} onChange={(e) => setPlanSummary(e.target.value)} />
-        <button className="btn secondary" onClick={savePlanSummary}>Plan ozeti kaydet</button>
-        <div className="progress"><span style={{ width: `${completion}%` }} /></div>
-        <div className="stack">
-          {tasks.map((task) => (
-            <div className="task-item row" key={task.id}>
-              <span>
-                {task.title}
-                <small className="muted" style={{ marginLeft: 8 }}>
-                  {task.assigned_to_member_id ? `assigned:${memberNameById.get(task.assigned_to_member_id) || task.assigned_to_member_id.slice(0, 8)}` : "unassigned"}
-                </small>
-                {taskAssignmentReason(task) ? <small className="muted" style={{ marginLeft: 8 }}>- {taskAssignmentReason(task)}</small> : null}
-              </span>
-              <button className="btn ghost" onClick={() => toggleTask(task)}>
-                {task.status === "DONE" ? "Undo" : "Done"}
-              </button>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      <section className="card stack" id="suggestions">
-        <div className="row">
-          <h2 style={{ margin: 0 }}>Akilli gorev onerileri</h2>
-          <button className="btn ghost" onClick={refreshSuggestions}>Yenile</button>
-        </div>
-        <small className="muted">Takvim uygunlugu + son 14 gun is yukune gore dagitim yapilir.</small>
-        <div className="stack">
-          {suggestions.map((s, idx) => (
-            <div className="task-item stack" key={`${s.title}-${idx}`}>
-              <div className="row">
-                <strong>{s.title}</strong>
-                <span className="badge">{s.assigned_to_display_name || s.assigned_to_member_id}</span>
+      {activeTab === "tasks" ? (
+        <section className="pane stack">
+          <div className="card stack">
+            <div className="row">
+              <h2 className="card-title">Plan ve gorevler</h2>
+              <div className="row compact">
+                <button className="ghost-btn" onClick={draftPlan}>Draft yenile</button>
+                <button className="primary-btn" onClick={approvePlan}>Approve</button>
               </div>
-              <small className="muted">{s.reason}</small>
             </div>
-          ))}
-        </div>
-        <button className="btn secondary" onClick={applySuggestions} disabled={suggestions.length === 0}>Onerileri gorevlere uygula</button>
-      </section>
-
-      <section className="card stack" id="members-rules">
-        <h2 style={{ margin: 0 }}>Uye, nudge ve kurallar</h2>
-        <select className="select" value={selectedMemberId} onChange={(e) => setSelectedMemberId(e.target.value)}>
-          {members.map((m) => (
-            <option key={m.id} value={m.id}>{m.display_name} ({m.role})</option>
-          ))}
-        </select>
-        <div className="row"><span>Nudge aktif</span><input type="checkbox" checked={nudgeEnabled} onChange={() => setNudgeEnabled((v) => !v)} /></div>
-        <div className="row"><span>Adult opt-in</span><input type="checkbox" checked={adultOptIn} onChange={() => setAdultOptIn((v) => !v)} /></div>
-        <div className="row"><span>Sensitive only private</span><input type="checkbox" checked={sensitivePrivateOnly} onChange={() => setSensitivePrivateOnly((v) => !v)} /></div>
-        <div className="row"><span>Adult content requires opt-in</span><input type="checkbox" checked={adultRequiresOptin} onChange={() => setAdultRequiresOptin((v) => !v)} /></div>
-        <div className="row"><span>Child adult block</span><input type="checkbox" checked={childAdultBlock} onChange={() => setChildAdultBlock((v) => !v)} /></div>
-        <h3 style={{ margin: "8px 0 0" }}>Task assignment rules</h3>
-        <div className="row"><span>Recent done weight</span><input className="input" style={{ maxWidth: 80 }} value={doneWeight} onChange={(e) => setDoneWeight(Number(e.target.value || 0))} /></div>
-        <div className="row"><span>Busy minute weight</span><input className="input" style={{ maxWidth: 80 }} value={busyWeight} onChange={(e) => setBusyWeight(Number(e.target.value || 0))} /></div>
-        <div className="row"><span>Daily load weight</span><input className="input" style={{ maxWidth: 80 }} value={dailyWeight} onChange={(e) => setDailyWeight(Number(e.target.value || 0))} /></div>
-        <div className="row"><span>Max tasks per day</span><input className="input" style={{ maxWidth: 80 }} value={maxTasksPerDay} onChange={(e) => setMaxTasksPerDay(Number(e.target.value || 1))} /></div>
-        <div className="row">
-          <button className="btn secondary" onClick={saveRulesAndNudges}>Kural ve nudge kaydet</button>
-          <button className="btn" onClick={generateNudge} disabled={!selectedMember}>Nudge generate</button>
-        </div>
-      </section>
-
-      <PlanningDinnerCard
-        plan={dinnerPlan}
-        candidates={dinnerCandidates}
-        onRun={runDinnerPlan}
-        onFinalize={finalizeDinnerPlan}
-        onVoteApprove={() => voteDinner("APPROVE")}
-        onVoteReject={() => voteDinner("REJECT")}
-      />
-
-      <DietProfilesCard
-        members={members}
-        profiles={dietProfiles}
-        selectedMemberId={dietMemberId}
-        selectedDietType={dietType}
-        onSelectMember={setDietMemberId}
-        onSelectDietType={setDietType}
-        onSave={saveDietProfile}
-      />
-
-      <DinnerHistoryCard history={dinnerHistory} />
-
-      <section className="card stack" id="kids-template">
-        <h2 style={{ margin: 0 }}>Kids template</h2>
-        <textarea className="input" rows={5} value={templateText} onChange={(e) => setTemplateText(e.target.value)} />
-        <button className="btn secondary" onClick={saveTemplate}>Template kaydet</button>
-      </section>
-
-      <section className="card stack" id="gamification">
-        <h2 style={{ margin: 0 }}>Gamification 2.0</h2>
-        <div className="row">
-          <span>Current streak</span>
-          <strong>{gamification?.current_streak ?? 0}</strong>
-        </div>
-        <div className="row">
-          <span>Best streak</span>
-          <strong>{gamification?.best_streak ?? 0}</strong>
-        </div>
-        <div className="row">
-          <span>Total points</span>
-          <strong>{gamification?.total_points ?? 0}</strong>
-        </div>
-        <h3 style={{ margin: 0 }}>Parent reward queue</h3>
-        <div className="stack">
-          {(gamification?.rewards || []).map((reward) => (
-            <div className="task-item row" key={reward.id}>
-              <span>{reward.reward_key}</span>
-              {reward.status === "PENDING" ? (
-                <button className="btn" onClick={() => redeemReward(reward.id)}>Redeem</button>
-              ) : (
-                <span className="badge">{reward.status}</span>
-              )}
+            <textarea className="field textarea" rows={3} value={planSummary} onChange={(event) => setPlanSummary(event.target.value)} />
+            <div className="row compact">
+              <button className="soft-btn" onClick={savePlanSummary}>Plan ozetini kaydet</button>
+              <button className="ghost-btn" onClick={runAssignmentWorker}>Worker assign</button>
             </div>
-          ))}
-        </div>
-      </section>
+            {workerInfo ? <small className="hint">{workerInfo}</small> : null}
+            <div className="progress-track"><span style={{ width: `${completion}%` }} /></div>
+          </div>
 
-      <section className="card stack" id="calendar">
-        <h2 style={{ margin: 0 }}>Takvim snapshot</h2>
-        <div className="row">
-          <input className="input" value={snapshotChatId} onChange={(e) => setSnapshotChatId(e.target.value)} placeholder="telegram_chat_id" />
-          <input className="input" value={snapshotStart} onChange={(e) => setSnapshotStart(e.target.value)} placeholder="10:00" />
-          <input className="input" value={snapshotEnd} onChange={(e) => setSnapshotEnd(e.target.value)} placeholder="11:00" />
-        </div>
-        <div className="row">
-          <button className="btn" onClick={uploadSnapshot} disabled={!selectedMemberId}>Upload</button>
-          <button className="btn secondary" onClick={() => confirmSnapshot("CONFIRM")} disabled={!snapshotId}>Confirm</button>
-          <button className="btn danger" onClick={() => confirmSnapshot("REJECT")} disabled={!snapshotId}>Reject</button>
-        </div>
-        <small className="muted">Snapshot id: {snapshotId || "-"}</small>
-        <div className="stack">
-          {calendarIntervals.map((i, idx) => (
-            <div className="task-item" key={`${i.start}-${i.end}-${idx}`}>{i.start} - {i.end}</div>
-          ))}
-        </div>
-      </section>
-
-      <section className="card stack" id="settings">
-        <h2 style={{ margin: 0 }}>Aile ayarlari</h2>
-        <input className="input" value={familyName} onChange={(e) => setFamilyName(e.target.value)} placeholder="Aile adi" />
-        <input className="input" value={timezone} onChange={(e) => setTimezone(e.target.value)} placeholder="Europe/Istanbul" />
-        <input className="input" value={language} onChange={(e) => setLanguage(e.target.value)} placeholder="tr" />
-        <select className="select" value={weekStart} onChange={(e) => setWeekStart(e.target.value)}>
-          <option value="MONDAY">MONDAY</option>
-          <option value="SUNDAY">SUNDAY</option>
-        </select>
-        <input className="input" value={quietStart} onChange={(e) => setQuietStart(e.target.value)} placeholder="23:00:00" />
-        <input className="input" value={quietEnd} onChange={(e) => setQuietEnd(e.target.value)} placeholder="07:30:00" />
-        <button className="btn" onClick={saveSettings}>Ayar kaydet</button>
-      </section>
-
-      <section className="card stack" id="sync-events">
-        <h2 style={{ margin: 0 }}>Telegram x Panel sync log</h2>
-        <div className="stack">
-          {syncEvents.map((evt) => (
-            <div className="task-item row" key={evt.id}>
-              <span>{evt.event_type}</span>
-              <small className="muted">{evt.direction}</small>
+          <div className="card stack">
+            <div className="row">
+              <h2 className="card-title">Gorev aksiyonlari</h2>
+              <div className="row compact">
+                <button className="primary-btn" onClick={() => openTaskModal("single")}>Tek gorev ekle</button>
+                <button className="soft-btn" onClick={() => openTaskModal("bulk")}>Toplu gorev modal</button>
+              </div>
             </div>
-          ))}
+            <small className="hint">Modal akisi: once olustur, istersen otomatik atama calistir.</small>
+          </div>
+
+          <div className="card stack">
+            <div className="row">
+              <h2 className="card-title">Akilli gorev onerileri</h2>
+              <div className="row compact">
+                <button className="ghost-btn" onClick={refreshSuggestions}>Yenile</button>
+                <button className="soft-btn" onClick={applySuggestions} disabled={suggestions.length === 0}>Uygula</button>
+              </div>
+            </div>
+            <div className="stack">
+              {suggestions.map((suggestion, index) => (
+                <div className="list-item" key={`${suggestion.title}-${index}`}>
+                  <div className="row">
+                    <strong>{suggestion.title}</strong>
+                    <span className="chip">{suggestion.assigned_to_display_name || suggestion.assigned_to_member_id}</span>
+                  </div>
+                  <small className="hint">{suggestion.reason}</small>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="card stack">
+            <h2 className="card-title">Bugunun gorev listesi</h2>
+            <div className="stack">
+              {tasks.map((task) => (
+                <div className="list-item" key={task.id}>
+                  <div className="row">
+                    <div className="stack compact-gap">
+                      <strong>{task.title}</strong>
+                      <small className="hint">
+                        {task.assigned_to_member_id
+                          ? `assigned: ${memberNameById.get(task.assigned_to_member_id) || task.assigned_to_member_id.slice(0, 8)}`
+                          : "unassigned"}
+                        {taskAssignmentReason(task) ? ` - ${taskAssignmentReason(task)}` : ""}
+                      </small>
+                    </div>
+                    <button className="ghost-btn" onClick={() => toggleTask(task)}>{task.status === "DONE" ? "Undo" : "Done"}</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
+      ) : null}
+
+      {activeTab === "telegram" ? (
+        <section className="pane stack">
+          <div className="card stack">
+            <h2 className="card-title">Telegram entegre sihirbazi</h2>
+            <p className="hint">Burada bagladigin kanallar Telegram mesajlari ile panel verisini esler. Dinner kararlari Telegram uzerinden yonetilir.</p>
+
+            <div className="wizard-step stack">
+              <h3 className="step-title">Adim 1 - Aile grup kanali</h3>
+              <p className="hint">Grup kanalina plan duyurulari ve ortak bildirimler gider.</p>
+              <div className="row">
+                <input className="field" value={groupChatId} onChange={(event) => setGroupChatId(event.target.value)} placeholder="Group chat id" />
+                <button className="primary-btn" onClick={linkGroup}>Grup kanalini bagla</button>
+              </div>
+            </div>
+
+            <div className="wizard-step stack">
+              <h3 className="step-title">Adim 2 - Uye ozel kanali</h3>
+              <p className="hint">Ozel kanal uyeye ozel nudge ve hassas bildirimler icin kullanilir.</p>
+              <div className="row">
+                <select className="field" value={selectedMemberId} onChange={(event) => setSelectedMemberId(event.target.value)}>
+                  {members.map((member) => (
+                    <option key={member.id} value={member.id}>{member.display_name} ({member.role})</option>
+                  ))}
+                </select>
+                <input className="field" value={privateChatId} onChange={(event) => setPrivateChatId(event.target.value)} placeholder="Private chat id" />
+                <button className="soft-btn" onClick={linkPrivate} disabled={!selectedMemberId}>Uye ozel kanalini bagla</button>
+              </div>
+            </div>
+
+            <div className="wizard-step stack">
+              <h3 className="step-title">Adim 3 - Baglanti dogrulama</h3>
+              <p className="hint">Asagida bagli channel tiplerini gorursun. Hata olursa chat id ve bot yetkilerini kontrol et.</p>
+              <div className="stack">
+                {channels.map((channel) => (
+                  <div className="list-item row" key={`${channel.telegram_chat_id}-${channel.type}`}>
+                    <span>{channel.type}</span>
+                    <span className="chip">{channel.telegram_chat_id}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </section>
+      ) : null}
+
+      {activeTab === "monitoring" ? (
+        <section className="pane stack">
+          <div className="card stack">
+            <h2 className="card-title">Planlamalar - dinner monitor</h2>
+            <p className="hint">Bu bolum sadece izleme amaclidir. Parent secimleri Telegram mesajlari uzerinden yapilir.</p>
+            {dinnerPlan ? (
+              <div className="list-item stack">
+                <div className="row">
+                  <strong>{dinnerPlan.chosen_meal_name || "AI yemek secimi"}</strong>
+                  <span className="chip">attempt {dinnerPlan.attempt_no}</span>
+                </div>
+                <small className="hint">Durum: {dinnerPlan.status}</small>
+                {dinnerPlan.ai_reasoning_summary ? <small className="hint">{dinnerPlan.ai_reasoning_summary}</small> : null}
+                {dinnerPlan.decision_reason ? <small className="hint">Karar nedeni: {dinnerPlan.decision_reason}</small> : null}
+              </div>
+            ) : (
+              <small className="hint">Bugun icin dinner plan kaydi yok.</small>
+            )}
+
+            <h3 className="step-title">Aday yemekler</h3>
+            <div className="stack">
+              {dinnerCandidates.map((candidate, idx) => (
+                <div className="list-item row" key={`${candidate.meal_name}-${idx}`}>
+                  <span>{candidate.meal_name}{candidate.is_selected ? " (secili)" : ""}</span>
+                  <small className="hint">similarity: {candidate.similarity_score ?? 0}</small>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="card stack">
+            <h2 className="card-title">Dinner history (30 gun)</h2>
+            <div className="stack">
+              {dinnerHistory.map((item, index) => (
+                <div className="list-item row" key={`${item.served_date}-${item.meal_name}-${index}`}>
+                  <span>{item.meal_name}</span>
+                  <small className="hint">{item.served_date}</small>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <details className="card advanced-log">
+            <summary>Advanced - Telegram x Panel sync log</summary>
+            <div className="stack">
+              {syncEvents.map((event) => (
+                <div className="list-item row" key={event.id}>
+                  <span>{event.event_type}</span>
+                  <small className="hint">{event.direction}</small>
+                </div>
+              ))}
+            </div>
+          </details>
+        </section>
+      ) : null}
+
+      {activeTab === "settings" ? (
+        <section className="pane stack">
+          <div className="card stack">
+            <h2 className="card-title">Aile ayarlari</h2>
+            <input className="field" value={familyName} onChange={(event) => setFamilyName(event.target.value)} placeholder="Aile adi" />
+            <input className="field" value={timezone} onChange={(event) => setTimezone(event.target.value)} placeholder="Europe/Istanbul" />
+            <input className="field" value={language} onChange={(event) => setLanguage(event.target.value)} placeholder="tr" />
+            <select className="field" value={weekStart} onChange={(event) => setWeekStart(event.target.value)}>
+              <option value="MONDAY">MONDAY</option>
+              <option value="SUNDAY">SUNDAY</option>
+            </select>
+            <div className="row">
+              <input className="field" value={quietStart} onChange={(event) => setQuietStart(event.target.value)} placeholder="23:00:00" />
+              <input className="field" value={quietEnd} onChange={(event) => setQuietEnd(event.target.value)} placeholder="07:30:00" />
+            </div>
+            <button className="primary-btn" onClick={saveSettings}>Aile ayarlarini kaydet</button>
+          </div>
+
+          <div className="card stack">
+            <h2 className="card-title">Uye, nudge ve kurallar</h2>
+            <select className="field" value={selectedMemberId} onChange={(event) => setSelectedMemberId(event.target.value)}>
+              {members.map((member) => (
+                <option key={member.id} value={member.id}>{member.display_name} ({member.role})</option>
+              ))}
+            </select>
+            <div className="toggle-row"><span>Nudge aktif</span><input type="checkbox" checked={nudgeEnabled} onChange={() => setNudgeEnabled((value) => !value)} /></div>
+            <div className="toggle-row"><span>Adult opt-in</span><input type="checkbox" checked={adultOptIn} onChange={() => setAdultOptIn((value) => !value)} /></div>
+            <div className="toggle-row"><span>Sensitive only private</span><input type="checkbox" checked={sensitivePrivateOnly} onChange={() => setSensitivePrivateOnly((value) => !value)} /></div>
+            <div className="toggle-row"><span>Adult content requires opt-in</span><input type="checkbox" checked={adultRequiresOptin} onChange={() => setAdultRequiresOptin((value) => !value)} /></div>
+            <div className="toggle-row"><span>Child adult block</span><input type="checkbox" checked={childAdultBlock} onChange={() => setChildAdultBlock((value) => !value)} /></div>
+
+            <h3 className="step-title">Assignment ayarlari</h3>
+            <div className="row">
+              <label className="compact-label">Recent done weight</label>
+              <input className="field tiny" value={doneWeight} onChange={(event) => setDoneWeight(Number(event.target.value || 0))} />
+            </div>
+            <div className="row">
+              <label className="compact-label">Busy minute weight</label>
+              <input className="field tiny" value={busyWeight} onChange={(event) => setBusyWeight(Number(event.target.value || 0))} />
+            </div>
+            <div className="row">
+              <label className="compact-label">Daily load weight</label>
+              <input className="field tiny" value={dailyWeight} onChange={(event) => setDailyWeight(Number(event.target.value || 0))} />
+            </div>
+            <div className="row">
+              <label className="compact-label">Max tasks per day</label>
+              <input className="field tiny" value={maxTasksPerDay} onChange={(event) => setMaxTasksPerDay(Number(event.target.value || 1))} />
+            </div>
+            <button className="soft-btn" onClick={saveRulesAndNudges}>Uye ve kural ayarlarini kaydet</button>
+          </div>
+
+          <div className="card stack">
+            <h2 className="card-title">Kids template</h2>
+            <textarea className="field textarea" rows={5} value={templateText} onChange={(event) => setTemplateText(event.target.value)} />
+            <button className="soft-btn" onClick={saveTemplate}>Template kaydet</button>
+          </div>
+        </section>
+      ) : null}
+
+      {taskModalOpen ? (
+        <div className="modal-backdrop" role="presentation" onClick={() => setTaskModalOpen(false)}>
+          <section className="modal-card" role="dialog" aria-modal="true" onClick={(event) => event.stopPropagation()}>
+            <div className="row">
+              <h2 className="card-title">Gorev olusturma modal</h2>
+              <button className="ghost-btn" onClick={() => setTaskModalOpen(false)}>Kapat</button>
+            </div>
+            <div className="segmented">
+              <button className={taskModalMode === "single" ? "seg-btn active" : "seg-btn"} onClick={() => setTaskModalMode("single")}>Tekli gorev</button>
+              <button className={taskModalMode === "bulk" ? "seg-btn active" : "seg-btn"} onClick={() => setTaskModalMode("bulk")}>Toplu gorev</button>
+            </div>
+
+            {taskModalMode === "single" ? (
+              <div className="stack">
+                <input className="field" value={newTaskTitle} onChange={(event) => setNewTaskTitle(event.target.value)} placeholder="Yeni gorev basligi" />
+                <label className="toggle-row"><span>Olusturunca worker assign calissin</span><input type="checkbox" checked={autoAssignAfterCreate} onChange={() => setAutoAssignAfterCreate((value) => !value)} /></label>
+                <button className="primary-btn" onClick={submitSingleTask}>Gorev olustur</button>
+              </div>
+            ) : (
+              <div className="stack">
+                <textarea
+                  className="field textarea"
+                  rows={6}
+                  value={bulkTaskText}
+                  onChange={(event) => setBulkTaskText(event.target.value)}
+                  placeholder={"Her satira bir gorev yaz\nSofrayi topla\nBulasik makinesi\nKiyafet katla"}
+                />
+                <label className="toggle-row"><span>Toplu olusturmadan sonra worker assign</span><input type="checkbox" checked={autoAssignAfterBulk} onChange={() => setAutoAssignAfterBulk((value) => !value)} /></label>
+                <button className="primary-btn" onClick={submitBulkTasks}>Toplu gorev olustur</button>
+              </div>
+            )}
+          </section>
         </div>
-      </section>
+      ) : null}
     </main>
   );
 }
