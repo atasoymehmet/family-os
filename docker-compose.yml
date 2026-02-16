@@ -1,0 +1,90 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: family
+      POSTGRES_PASSWORD: family
+      POSTGRES_DB: family_os
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7
+    ports:
+      - "6379:6379"
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio123
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+
+  core_api:
+    image: python:3.12-slim
+    working_dir: /app
+    command: bash -lc "pip install -e .[dev] && uvicorn apps.core_api.app.main:app --host 0.0.0.0 --port 8000"
+    env_file:
+      - .env.example
+    volumes:
+      - ./:/app
+    depends_on:
+      - postgres
+      - redis
+    ports:
+      - "8000:8000"
+
+  bot_service:
+    image: python:3.12-slim
+    working_dir: /app
+    command: bash -lc "pip install -e .[dev] && uvicorn apps.bot_service.main:app --host 0.0.0.0 --port 8001"
+    env_file:
+      - .env.example
+    volumes:
+      - ./:/app
+    depends_on:
+      - core_api
+    ports:
+      - "8001:8001"
+
+  worker:
+    image: python:3.12-slim
+    working_dir: /app
+    command: bash -lc "pip install -e .[dev] && celery -A apps.worker.app.celery_app.celery_app worker --loglevel=info"
+    env_file:
+      - .env.example
+    volumes:
+      - ./:/app
+    depends_on:
+      - redis
+      - postgres
+
+  beat:
+    image: python:3.12-slim
+    working_dir: /app
+    command: bash -lc "pip install -e .[dev] && celery -A apps.worker.app.celery_app.celery_app beat --loglevel=info"
+    env_file:
+      - .env.example
+    volumes:
+      - ./:/app
+    depends_on:
+      - redis
+
+  web:
+    image: node:20
+    working_dir: /app/apps/web
+    command: sh -lc "npm install && npm run dev"
+    volumes:
+      - ./:/app
+    ports:
+      - "3000:3000"
+    depends_on:
+      - core_api
+
+volumes:
+  pgdata:
