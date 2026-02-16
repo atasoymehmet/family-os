@@ -26,6 +26,18 @@ celery_app.conf.update(
             "task": "worker.daily_briefing_job",
             "schedule": crontab(hour=9, minute=0),
         },
+        "dinnerGenerateAttemptJob": {
+            "task": "worker.dinner_generate_attempt",
+            "schedule": crontab(hour=8, minute=30),
+        },
+        "dinnerFinalizeWindowJob": {
+            "task": "worker.dinner_finalize_window",
+            "schedule": crontab(hour=9, minute="*/5"),
+        },
+        "dinnerCutoffEnforcerJob": {
+            "task": "worker.dinner_cutoff_enforcer",
+            "schedule": crontab(hour=11, minute=0),
+        },
     },
 )
 

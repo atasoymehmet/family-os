@@ -7,7 +7,9 @@ Run after deployment is complete and webhook is configured.
 ```bash
 python scripts/deploy/demo_smoke.py \
   --api-base https://api.demo.example \
-  --web-base https://demo.example
+  --web-base https://demo.example \
+  --family-id <family-id> \
+  --parent-session <parent-session-optional>
 ```
 
 ## Manual checks
@@ -17,6 +19,8 @@ python scripts/deploy/demo_smoke.py \
 3. `kids/today` renders and can send `done` updates.
 4. Created tasks appear in parent panel and can be toggled.
 5. Worker/beat logs show recurring job execution.
+6. Planlamalar -> AI dinner plan uretilir, 30dk pencere ve finalize akisi dogrulanir.
+7. Dinner onayi sonrasi market listesi Telegram veya panelde gorunur.
 
 ## Evidence to capture
 

@@ -2,6 +2,10 @@
 
 import { useEffect, useMemo, useState } from "react";
 
+import DietProfilesCard from "./components/DietProfilesCard";
+import DinnerHistoryCard from "./components/DinnerHistoryCard";
+import PlanningDinnerCard from "./components/PlanningDinnerCard";
+
 const DEFAULT_FAMILY_ID = "4fa67dc2-a16f-4c5e-bd9e-a4f5cf8f3b12";
 const API = "/backend/api";
 
@@ -22,6 +26,30 @@ type GamificationSummary = {
   best_streak: number;
   total_points: number;
   rewards: Reward[];
+};
+type DietProfile = {
+  member_id: string;
+  diet_type: string;
+  allergens: string[];
+  restrictions: string[];
+  macro_targets: Record<string, string | number | boolean>;
+  notes: string | null;
+};
+type DinnerCandidate = {
+  meal_name: string;
+  similarity_score?: number;
+  is_selected?: boolean;
+};
+type DinnerPlan = {
+  id: string;
+  attempt_no: number;
+  status: string;
+  chosen_meal_name: string | null;
+  ai_reasoning_summary: string | null;
+};
+type DinnerHistoryItem = {
+  served_date: string;
+  meal_name: string;
 };
 
 async function callApi<T>(path: string, init: RequestInit = {}, session?: string): Promise<T> {
@@ -91,6 +119,12 @@ export default function ParentDashboardPage() {
   const [calendarIntervals, setCalendarIntervals] = useState<Array<{ start: string; end: string }>>([]);
   const [syncEvents, setSyncEvents] = useState<SyncEvent[]>([]);
   const [gamification, setGamification] = useState<GamificationSummary | null>(null);
+  const [dietProfiles, setDietProfiles] = useState<DietProfile[]>([]);
+  const [dietMemberId, setDietMemberId] = useState("");
+  const [dietType, setDietType] = useState("NONE");
+  const [dinnerPlan, setDinnerPlan] = useState<DinnerPlan | null>(null);
+  const [dinnerCandidates, setDinnerCandidates] = useState<DinnerCandidate[]>([]);
+  const [dinnerHistory, setDinnerHistory] = useState<DinnerHistoryItem[]>([]);
 
   const today = new Date().toISOString().slice(0, 10);
 
@@ -138,12 +172,43 @@ export default function ParentDashboardPage() {
     const firstParent = memberRows.members.find((m) => m.role.includes("PARENT"));
     const chosen = firstParent?.id || memberRows.members[0]?.id || "";
     setSelectedMemberId(chosen);
+    setDietMemberId(chosen);
 
     setChannels(channelRows.channels);
     setPlanSummary(plan.summary);
     setTasks(taskRows.tasks);
     setSyncEvents(events.events || []);
     setSuggestions(initialSuggestions.suggestions || []);
+
+    try {
+      const [profiles, history] = await Promise.all([
+        callApi<{ profiles: DietProfile[] }>(`/planning/diet-profiles?family_id=${familyId}`, {}, activeSession),
+        callApi<{ history: DinnerHistoryItem[] }>(`/planning/dinner/history?family_id=${familyId}&days=30`, {}, activeSession),
+      ]);
+      setDietProfiles(profiles.profiles || []);
+      setDinnerHistory(history.history || []);
+      const profileForMember = (profiles.profiles || []).find((profile) => profile.member_id === chosen);
+      if (profileForMember) {
+        setDietType(profileForMember.diet_type);
+      }
+    } catch (_err) {
+      setDietProfiles([]);
+      setDinnerHistory([]);
+    }
+
+    try {
+      const plan = await callApi<DinnerPlan>(`/planning/dinner/today?family_id=${familyId}`, {}, activeSession);
+      setDinnerPlan(plan);
+      const candidateRows = await callApi<{ candidates: DinnerCandidate[] }>(
+        `/planning/dinner/candidates?plan_id=${plan.id}&family_id=${familyId}`,
+        {},
+        activeSession,
+      );
+      setDinnerCandidates(candidateRows.candidates || []);
+    } catch (_err) {
+      setDinnerPlan(null);
+      setDinnerCandidates([]);
+    }
 
     if (templates.templates[0]) {
       setTemplateText((templates.templates[0].items || []).join("\n"));
@@ -510,6 +575,48 @@ export default function ParentDashboardPage() {
     await loadDashboard(session);
   }
 
+  async function saveDietProfile() {
+    if (!session || !dietMemberId) return;
+    await callApi(
+      `/planning/diet-profile/${dietMemberId}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ family_id: familyId, diet_type: dietType, allergens: [], restrictions: [], macro_targets: {}, notes: null }),
+      },
+      session,
+    );
+    await loadDashboard(session);
+  }
+
+  async function runDinnerPlan() {
+    if (!session) return;
+    await callApi(`/planning/dinner/run?family_id=${familyId}`, { method: "POST" }, session);
+    await loadDashboard(session);
+  }
+
+  async function finalizeDinnerPlan() {
+    if (!session || !dinnerPlan) return;
+    await callApi(
+      `/planning/dinner/${dinnerPlan.id}/finalize`,
+      { method: "POST", body: JSON.stringify({ family_id: familyId }) },
+      session,
+    );
+    await loadDashboard(session);
+  }
+
+  async function voteDinner(vote: "APPROVE" | "REJECT") {
+    if (!session || !dinnerPlan || !selectedMemberId) return;
+    await callApi(
+      `/planning/dinner/${dinnerPlan.id}/vote`,
+      {
+        method: "POST",
+        body: JSON.stringify({ family_id: familyId, member_id: selectedMemberId, vote, note: "panel" }),
+      },
+      session,
+    );
+    await loadDashboard(session);
+  }
+
   if (!session) {
     return (
       <main className="shell stack">
@@ -656,6 +763,27 @@ export default function ParentDashboardPage() {
           <button className="btn" onClick={generateNudge} disabled={!selectedMember}>Nudge generate</button>
         </div>
       </section>
+
+      <PlanningDinnerCard
+        plan={dinnerPlan}
+        candidates={dinnerCandidates}
+        onRun={runDinnerPlan}
+        onFinalize={finalizeDinnerPlan}
+        onVoteApprove={() => voteDinner("APPROVE")}
+        onVoteReject={() => voteDinner("REJECT")}
+      />
+
+      <DietProfilesCard
+        members={members}
+        profiles={dietProfiles}
+        selectedMemberId={dietMemberId}
+        selectedDietType={dietType}
+        onSelectMember={setDietMemberId}
+        onSelectDietType={setDietType}
+        onSave={saveDietProfile}
+      />
+
+      <DinnerHistoryCard history={dinnerHistory} />
 
       <section className="card stack" id="kids-template">
         <h2 style={{ margin: 0 }}>Kids template</h2>

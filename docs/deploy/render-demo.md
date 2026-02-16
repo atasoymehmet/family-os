@@ -38,6 +38,11 @@ Optional object storage keys (if related flows are used):
 - `S3_ACCESS_KEY`
 - `S3_SECRET_KEY`
 
+Dinner planning worker jobs (optional but recommended for milestone):
+
+- `CORE_API_BASE` (worker tarafinda core API base URL)
+- `DINNER_JOB_FAMILY_IDS` (virgulle ayrilmis family id listesi)
+
 ## 4) Deploy Order
 
 1. Deploy `family-os-core-api` and confirm migration logs are successful
@@ -52,6 +57,7 @@ Optional object storage keys (if related flows are used):
 3. Register Telegram webhook to bot service URL
 4. Send a test Telegram message and verify bot response/logs
 5. Verify worker and beat logs show task scheduling/execution
+6. Verify `Planlamalar` bolumunde dinner attempt, vote ve finalize durumlari gorunuyor
 
 ## 6) Troubleshooting
 
